@@ -15,6 +15,7 @@ import hmac
 import re
 
 _IDENTITY = re.compile(r"^[a-z0-9-]{1,32}$")
+_LABEL = re.compile(r"^[a-z-]+$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_TEXT = re.compile(
     r"^mls1 gid=([0-9a-f]{32}) epoch=([1-9][0-9]*) adds=([a-z0-9-]+(?:,[a-z0-9-]+)*)"
@@ -38,6 +39,7 @@ def _xor(left, right):
 def _commit_tag(secret, group_id, epoch, adds, path):
     return _digest(
         b"mls-commit-tag|"
+        + secret
         + b"|"
         + group_id.encode("ascii")
         + b"|"
@@ -72,8 +74,8 @@ def create_group(identity, seed):
     if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
         raise ValueError("invalid seed")
     seed = bytes(seed)
-    group_id = _digest(seed)[:16].hex()
-    secret = _digest(b"mls-secret|" + (0).to_bytes(4, "big") + seed)
+    group_id = _digest(b"mls-group|" + seed)[:16].hex()
+    secret = _digest(b"mls-secret|" + seed + (0).to_bytes(4, "big"))
     return {
         "phase": "active",
         "group_id": group_id,
@@ -94,6 +96,10 @@ def propose_add(state, identity, key_package):
     _check_identity(identity)
     if not isinstance(key_package, str) or _HEX64.fullmatch(key_package) is None:
         raise ValueError("invalid key package")
+    if identity in state["members"] or any(
+        item["identity"] == identity for item in state["pending"]
+    ):
+        raise ValueError("duplicate member")
     proposed = dict(state)
     proposed["pending"] = list(state["pending"]) + [
         {"identity": identity, "key_package": key_package}
@@ -109,27 +115,35 @@ def commit_pending(state):
     pending = state["pending"]
     if not pending:
         raise ValueError("nothing to commit")
-    epoch = state["epoch"]
+    old_epoch = state["epoch"]
+    new_epoch = old_epoch + 1
     group_id = state["group_id"]
     adds = ",".join(item["identity"] for item in pending)
-    members = list(state["members"])
-    new_secret = state["secret"]
-    path = _xor(new_secret, _digest(b"mls-path|" + state["secret"]))
-    tag = _commit_tag(state["secret"], group_id, epoch, adds, path)
+    members = list(state["members"]) + [item["identity"] for item in pending]
+    old_secret = state["secret"]
+    new_secret = _digest(
+        b"mls-next|"
+        + old_secret
+        + new_epoch.to_bytes(4, "big")
+        + b"|"
+        + adds.encode("ascii")
+    )
+    path = _xor(new_secret, _digest(b"mls-path|" + old_secret))
+    tag = _commit_tag(old_secret, group_id, new_epoch, adds, path)
     commit = {
         "group_id": group_id,
-        "epoch": epoch,
+        "epoch": new_epoch,
         "adds": [dict(item) for item in pending],
         "path": path,
         "tag": tag,
     }
     welcomes = []
     for item in pending:
-        seal = _xor(new_secret, _digest(b"mls-kp|" + group_id.encode("ascii")))
+        seal = _xor(new_secret, _digest(b"mls-kp|" + item["key_package"].encode("ascii")))
         welcomes.append(
             {
                 "group_id": group_id,
-                "epoch": epoch,
+                "epoch": new_epoch,
                 "member": item["identity"],
                 "members": list(members),
                 "kp": item["key_package"],
@@ -139,7 +153,7 @@ def commit_pending(state):
         )
     committed = dict(state)
     committed["phase"] = "active"
-    committed["epoch"] = epoch
+    committed["epoch"] = new_epoch
     committed["members"] = members
     committed["secret"] = new_secret
     committed["pending"] = []
@@ -183,14 +197,18 @@ def process_commit(state, text):
         raise ValueError("invalid commit")
     if epoch != state["epoch"] + 1:
         raise ValueError("invalid commit")
-    if not hmac.compare_digest(_commit_tag(state["secret"], group_id, epoch, adds, path), tag):
+    if not hmac.compare_digest(
+        _commit_tag(state["secret"], group_id, epoch, adds, path), tag
+    ):
         raise ValueError("invalid commit")
-    new_secret = _xor(path, _digest(b"mls-path|" + state["secret"]))
     identities = adds.split(",")
+    if len(set(identities)) != len(identities):
+        raise ValueError("invalid commit")
     for identity in identities:
         _check_identity(identity)
         if identity in state["members"]:
             raise ValueError("invalid commit")
+    new_secret = _xor(path, _digest(b"mls-path|" + state["secret"]))
     applied = dict(state)
     applied["epoch"] = epoch
     applied["secret"] = new_secret
@@ -242,6 +260,12 @@ def join_from_welcome(text, key_package):
     tag = match.group(7)
     if kp != key_package:
         raise ValueError("invalid welcome")
+    if not hmac.compare_digest(_welcome_tag(member, kp, seal), tag):
+        raise ValueError("invalid welcome")
+    if len(set(members)) != len(members) or member not in members:
+        raise ValueError("invalid welcome")
+    for identity in members:
+        _check_identity(identity)
     secret = _xor(seal, _digest(b"mls-kp|" + kp.encode("ascii")))
     return {
         "phase": "joined",
@@ -267,9 +291,9 @@ def export_secret(state, label, length):
     """Expand an application secret from the current epoch secret."""
     if state.get("phase") not in ("active", "joined"):
         raise ValueError("bad phase")
-    if not isinstance(label, str) or _IDENTITY.fullmatch(label) is None:
+    if not isinstance(label, str) or _LABEL.fullmatch(label) is None or len(label) > 32:
         raise ValueError("invalid label")
-    if type(length) is not int or not (0 <= length <= 64):
+    if type(length) is not int or not (16 <= length <= 64):
         raise ValueError("invalid length")
     output = b""
     counter = 1
